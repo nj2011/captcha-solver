@@ -29,7 +29,17 @@ const THR = {
 let ortP;
 async function ort() {
   if (!ortP) {
-    ortP = import(chrome.runtime.getURL('libs/onnxruntime-web/ort.esm.js')).catch(err => {
+    ortP = import(chrome.runtime.getURL('libs/onnxruntime-web/ort.esm.js')).then(mod => {
+      try {
+        // Multi-threaded WASM needs cross-origin isolation (available in the
+        // extension offscreen document, not in web-page content scripts).
+        if (mod.env && mod.env.wasm && globalThis.crossOriginIsolated) {
+          mod.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
+          mod.env.wasm.simd = true;
+        }
+      } catch (e) { console.warn('[ort] thread config skipped:', e); }
+      return mod;
+    }).catch(err => {
       console.error('[ort] Failed to load ONNX Runtime module:', err);
       ortP = undefined;
       throw err;
@@ -295,9 +305,32 @@ export async function recognizeRecaptcha(payload) {
     if (idx == null) return { error: `unknown_class_in_type_model:${label}` };
 
     const sess = await getTypeSession();
-    const outs = await Promise.all(tensors.map(t => runSafe(sess, { input: t })));
-
-    const probs = outs.map(o => probForLabel(o, idx));
+    // Fast path: one batched run for all tiles instead of N serialized runs
+    // behind the session lock. Falls back to per-tile runs on any mismatch.
+    let probs = null;
+    try {
+      const n = tensors.length;
+      const size = tensors[0].data.length;
+      if (n > 1 && tensors.every(t => t.data.length === size)) {
+        const { Tensor } = await ort();
+        const data = new Float32Array(size * n);
+        tensors.forEach((t, i) => data.set(t.data, i * size));
+        const batch = new Tensor('float32', data, [n, ...tensors[0].dims.slice(1)]);
+        const out = await runSafe(sess, { input: batch });
+        const o = firstTensor(out);
+        const per = o.dims.length > 1 ? o.dims[o.dims.length - 1] : Math.floor(o.data.length / n);
+        if (o.dims[0] === n && per > idx) {
+          probs = Array.from({ length: n }, (_, i) => sigmoid(o.data[i * per + idx]));
+        }
+      }
+    } catch (e) {
+      console.warn('[AI] batched type run failed, sequential fallback:', e);
+      probs = null;
+    }
+    if (!probs) {
+      const outs = await Promise.all(tensors.map(t => runSafe(sess, { input: t })));
+      probs = outs.map(o => probForLabel(o, idx));
+    }
     const data  = probs.map(p => p > thr);
 
     if (DEBUG) {

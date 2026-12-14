@@ -66,7 +66,7 @@ importScripts(chrome.runtime.getURL('background_sqlite.js'));
         disabled_hosts: [],
         recaptcha_auto_open: !0,
         recaptcha_auto_solve: !0,
-        recaptcha_solve_delay_time: 2e3,
+        recaptcha_solve_delay_time: 0,
         recaptcha_solve_delay: !0,
     };
     var v = i.action,

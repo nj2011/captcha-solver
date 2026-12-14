@@ -234,6 +234,24 @@ async function connect() {
   }
 }
 
+// ---- AI recognition (persistent ONNX sessions for content scripts) ----
+let aiModulePromise = null;
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.type !== 'ai_recognition' || msg.forwardedAI !== true) return false;
+  (async () => {
+    try {
+      if (!aiModulePromise) aiModulePromise = import(chrome.runtime.getURL('captcha/recaptcha_ai.js'));
+      const { recognizeRecaptcha } = await aiModulePromise;
+      const result = await recognizeRecaptcha(msg.payload);
+      sendResponse(result && typeof result === 'object' ? result : { error: 'ai_empty_result' });
+    } catch (e) {
+      console.error('[ai-offscreen]', e);
+      sendResponse({ error: 'ai_offscreen_failed: ' + (e?.message || e) });
+    }
+  })();
+  return true;
+});
+
 // ---- Message listeners (from background_ws.js) ----
 chrome.runtime.onMessage.addListener((msg) => {
   try {

@@ -176,9 +176,15 @@ async def _configure_extension(page, cdp):
             ctx = page.context
             opt_page = await ctx.new_page()
             await opt_page.goto(f"chrome-extension://{ext_id}/popup.html")
-            await asyncio.sleep(2)
+            try:
+                await opt_page.wait_for_function(
+                    "() => document.getElementById('enabled')?.checked === true", timeout=5000)
+            except Exception:
+                await asyncio.sleep(1)
             await opt_page.evaluate(f"""
                 () => {{
+                    const delayEl = document.getElementById('delay');
+                    if (delayEl) {{ delayEl.value = '0'; delayEl.dispatchEvent(new Event('input', {{bubbles: true}})); }}
                     const inputs = document.querySelectorAll('input');
                     inputs.forEach(i => {{
                         if (i.type === 'text' || i.type === 'password' || i.name?.includes('key') || i.name?.includes('api')) {{
@@ -220,6 +226,9 @@ async def init_one_browser(idx):
             "--disable-gpu",
             "--no-zygote",
             "--aggressive-cache-discard",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
             "--disk-cache-size=1",
             "--media-cache-size=1",
             "--js-flags=--max-old-space-size=96",
@@ -232,7 +241,7 @@ async def init_one_browser(idx):
     await page.add_init_script(HOOK_JS)
     await page.goto("about:blank")
     # Wait for extension service worker to initialize
-    await asyncio.sleep(5)
+    await asyncio.sleep(2)
     try:
         cdp = await page.context.new_cdp_session(page)
         await _configure_extension(page, cdp)
@@ -302,7 +311,12 @@ async def solve_recaptcha(task):
         print(f"[task {task.id}] Navigating to {task.pageurl}")
 
         await page.goto(task.pageurl, wait_until="domcontentloaded", timeout=30000)
-        await asyncio.sleep(4)
+        try:
+            await page.wait_for_function(
+                "() => document.querySelector('iframe[src*=\"recaptcha\"][src*=\"anchor\"]') || !!window.grecaptcha",
+                timeout=12000)
+        except Exception:
+            pass
 
         # Find the reCAPTCHA anchor iframe and click the checkbox
         frames = page.frames
@@ -320,7 +334,7 @@ async def solve_recaptcha(task):
             # the form-submit trigger below is the fallback, so never abort here)
             checkbox = anchor_frame.locator('#recaptcha-anchor')
             try:
-                await checkbox.click(timeout=5000, force=True)
+                await checkbox.click(timeout=3000, force=True)
             except Exception as e:
                 print(f"[task {task.id}] anchor click failed ({str(e)[:120]}), continuing to submit trigger")
             print(f"[task {task.id}] Clicked checkbox!")
@@ -367,15 +381,15 @@ async def solve_recaptcha(task):
             ("input[type=password]", "SolverPlaceholder1!"),
         ]:
             try:
-                await page.locator(_sel).first.fill(_val, timeout=3000)
+                await page.locator(_sel).first.fill(_val, timeout=1000)
             except Exception:
                 pass
         try:
-            await page.locator('input[type="checkbox"]').first.check(timeout=3000, force=True)
+            await page.locator('input[type="checkbox"]').first.check(timeout=1000, force=True)
         except Exception:
             pass
         try:
-            await page.locator("button[type=submit]").first.click(timeout=5000)
+            await page.locator("button[type=submit]").first.click(timeout=2500)
             print(f"[task {task.id}] Clicked submit button (invisible trigger)")
         except Exception as e:
             print(f"[task {task.id}] No submit button: {e}")
@@ -401,7 +415,7 @@ async def solve_recaptcha(task):
                     return
             except Exception:
                 pass
-            await asyncio.sleep(3)
+            await asyncio.sleep(0.25)
 
         task.status = "failed"
         task.error = "TIMEOUT"

@@ -491,6 +491,34 @@ self.WS_MODE_AVAILABLE = true;
     });
   }
 
+  // ---- AI recognition relay (content script -> offscreen doc) ----
+  // The offscreen document keeps the ONNX sessions warm across solves and
+  // can use multi-threaded WASM. Falls back to in-frame inference upstream.
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
+    if (msg.type !== 'ai_recognition' || msg.forwardedAI === true) return false;
+    (async () => {
+      try {
+        await ensureOffscreen();
+        let lastErr;
+        for (let i = 0; i < 25; i++) {
+          try {
+            const result = await chrome.runtime.sendMessage({ type: 'ai_recognition', forwardedAI: true, payload: msg.payload });
+            sendResponse(result && typeof result === 'object' ? result : { error: 'ai_empty_result' });
+            return;
+          } catch (e) {
+            lastErr = e;
+            await new Promise(r => setTimeout(r, 200));
+          }
+        }
+        sendResponse({ error: 'ai_offscreen_unreachable: ' + (lastErr?.message || lastErr) });
+      } catch (e) {
+        sendResponse({ error: 'ai_relay_failed: ' + (e?.message || e) });
+      }
+    })();
+    return true;
+  });
+
   // ---- Message handler ----
   const WS_MSG_TYPES = new Set([
     'open', 'clear', 'recaptcha_solved', 'recaptcha_error', 'recaptcha_activity',

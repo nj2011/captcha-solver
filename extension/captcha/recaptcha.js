@@ -305,10 +305,26 @@ if (grid === '3x3') {
 }
 
     let recogModPromise;
+    let aiOffscreenFailed = false;
+    async function recognizeViaOffscreen(payload) {
+      const respP = chrome.runtime.sendMessage({ type: 'ai_recognition', payload });
+      const timeoutP = new Promise((_, rej) => setTimeout(() => rej(new Error('ai_offscreen_timeout')), 240000));
+      const resp = await Promise.race([respP, timeoutP]);
+      if (resp && typeof resp === 'object' && !('error' in resp)) return resp;
+      throw new Error('ai_offscreen_' + (resp?.error || 'empty'));
+    }
     async function recognizeWithAI(payload) {
+      if (!aiOffscreenFailed) {
+        try {
+          return await recognizeViaOffscreen(payload);
+        } catch (e) {
+          aiOffscreenFailed = true;
+          console.warn('[AI] offscreen recognition failed, falling back to in-frame:', (e && e.message) || e);
+        }
+      }
       if (!recogModPromise) {
         recogModPromise = import(
-          chrome.runtime.getURL('captcha/recaptcha_ai.js')  
+          chrome.runtime.getURL('captcha/recaptcha_ai.js')
         );
       }
       const { recognizeRecaptcha } = await recogModPromise;
@@ -362,7 +378,7 @@ if (grid === '3x3') {
 		e.timedout = !1, j.push(e);
 		let n, o = setInterval(async () => {
 			await z(e, C()) || (clearTimeout(n), clearInterval(o))
-		}, 400);
+		}, 150);
 		t && (n = setTimeout(() => clearInterval(o), t), e.timedout = !0)
 	}
 	async function z(e, t) {
@@ -607,7 +623,7 @@ if (grid === '3x3') {
 		w = !0, k(S);
 		let e;
 		R = new MutationObserver(() => {
-			clearTimeout(e), e = setTimeout(() => k(S), 200)
+			clearTimeout(e), e = setTimeout(() => k(S), 50)
 		}), R.observe(document.body, {
 			childList: !0,
 			subtree: !0
@@ -647,7 +663,7 @@ if (grid === '3x3') {
 
 	async function Ce() {
 		for (;;) {
-			await l(1e3);
+			await l(200);
 			let e = document.querySelector(".rc-imageselect-instructions");
 			if (!e) continue;
 			let t = e.innerText.split(`
@@ -677,7 +693,7 @@ if (grid === '3x3') {
 
 async function ke() {
   if (re) return;                                    
-  for (re = !0; w && (we() || xe());) await l(1e3);  
+  for (re = !0; w && (we() || xe());) await l(250);  
 
   const solvingid = getSolvingId(true);
   let prev44Src = null;
@@ -719,7 +735,7 @@ async function ke() {
     if (t === 2) {
       const src44 = o[0]?.src || '';
       if (src44 && src44 === prev44Src) {
-        await l(1000);
+        await l(250);
         continue;
       }
       prev44Src = src44;
@@ -746,13 +762,13 @@ async function ke() {
       if (isFinalVerifyButton()) {
         incStep();
       }
-      await l(3000);
+      await l(400);
       continue;
     }
 
     
     if (m.some(te)) {
-      await l(3000);
+      await l(400);
       continue;
     }
 
@@ -786,7 +802,7 @@ async function ke() {
     
     if (!g || 'error' in g) {
       console.warn(`[recaptcha ERROR]`, 'api error', g);
-      await l(2000);
+      await l(500);
       continue;
     }
     if (isDyn33) dyn33_recogCount++;
@@ -890,7 +906,7 @@ async function ke() {
 
     
     if ((!a || !g.data.some(Boolean)) && !forcedDyn33Click) {
-      await l(200);
+      await l(50);
       _({ action: 'click', selector: '#recaptcha-verify-button' });
       if (isFinalVerifyButton()) {
         incStep(); 
@@ -902,7 +918,7 @@ async function ke() {
     
     await oe(S);
     while (document.querySelectorAll('.rc-imageselect-dynamic-selected').length > 0) {
-      await l(1000);
+      await l(200);
     }
   }
 }

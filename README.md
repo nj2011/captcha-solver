@@ -55,6 +55,17 @@ immediately, from the same IP the browser solved from when possible.
 Clients using `--jobs N` (see `a.py`) should poll at least
 ~5 min × solves-queued-per-worker.
 
+## Speed
+
+Solves avoid fixed sleeps (widget-ready waits, 0.25 s token polling,
+extension challenge loops at 150–250 ms, solve delay forced to 0 at
+worker startup). Image recognition runs in the persistent offscreen
+document instead of the per-frame content script, so the ONNX sessions
+stay warm across solves and WASM can use multiple threads where
+cross-origin isolation allows; the type model runs all tiles as one
+batch (sequential fallback). The remaining time is Google serving each
+challenge round plus inference.
+
 ## Deploy (Render)
 
 Web Service → Docker, repo root is the service root (`render.yaml`
