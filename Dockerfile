@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb xauth \
         libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 \
         libasound2 libpango-1.0-0 libcairo2 libxkbcommon0 \
-        libgl1 libglib2.0-0 fonts-liberation \
+        libgl1 libglib2.0-0 fonts-liberation libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
