@@ -88,7 +88,7 @@ async def init_browser():
     os.makedirs(user_data_dir, exist_ok=True)
     
     # Set DISPLAY for headed mode (needed for extension rendering)
-    os.environ.setdefault("DISPLAY", ":99")
+    os.environ["DISPLAY"] = ":99"
     
     browser_ctx = await pw_instance.chromium.launch_persistent_context(
         user_data_dir,
@@ -177,7 +177,16 @@ async def init_browser():
 async def solve_recaptcha(task):
     """Solve a reCAPTCHA by navigating to the page and clicking the checkbox"""
     global solved_count, failed_count
-    
+
+    try:
+        await asyncio.wait_for(browser_ready.wait(), timeout=180)
+    except Exception:
+        task.status = "failed"
+        task.error = "browser not ready"
+        failed_count += 1
+        print(f"[task {task.id}] browser not ready")
+        return
+
     async with solving_lock:
         try:
             print(f"[task {task.id}] Navigating to {task.pageurl}")
@@ -442,15 +451,24 @@ async def main():
     print(f"  Server Port: {SERVER_PORT}")
     print(f"  Extension: {EXTENSION_PATH}")
     
-    # Start browser
-    await init_browser()
-    
-    # Start HTTP server in a thread
+    # Start HTTP first so port detection/health never depend on browser
     server = HTTPServer(('0.0.0.0', SERVER_PORT), SolverHandler)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     print(f"[http] Server listening on :{SERVER_PORT}")
-    
+
+    async def init_with_retries():
+        for attempt in range(1, 6):
+            try:
+                await init_browser()
+                return
+            except Exception as e:
+                print(f"[browser] init attempt {attempt} failed: {e}")
+                await asyncio.sleep(5)
+        print("[browser] init failed after retries; HTTP still serving")
+
+    asyncio.create_task(init_with_retries())
+
     # Keep running
     try:
         while True:
