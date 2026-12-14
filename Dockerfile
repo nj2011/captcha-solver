@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # Headed Chromium + Xvfb for patchright; libgl/glib for ddddocr (opencv).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         chromium \
-        xvfb \
+        xvfb xauth \
         libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 \
         libasound2 libpango-1.0-0 libcairo2 libxkbcommon0 \
         libgl1 libglib2.0-0 fonts-liberation \
