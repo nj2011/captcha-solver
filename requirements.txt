@@ -1,1 +1,1 @@
-playwright==1.64.4
+playwright==1.66.0
