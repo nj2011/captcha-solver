@@ -1,0 +1,4 @@
+__pycache__/
+samples/
+solver.env
+*.log

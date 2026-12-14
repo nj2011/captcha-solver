@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: captcha-solver
+    env: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: SOLVER_TOKEN
+        generateValue: true
+      - key: IDLE_SEC
+        value: "180"
+      - key: SOLVE_TIMEOUT_SEC
+        value: "90"
