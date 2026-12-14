@@ -140,34 +140,14 @@ function normalizeLabel(raw) {
   return KNOWN.has(maybe) ? maybe : null;
 }
 
-function lookupViaBackgroundRaw(op, args) {
+function lookupViaBackground(args) {
   const reqId = `${Date.now()}-${Math.random()}`;
   return new Promise(resolve => {
-    chrome.runtime.sendMessage([reqId, op, args], (resp) => {
+    chrome.runtime.sendMessage([reqId, 'phash::lookup', args], (resp) => {
       if (chrome.runtime.lastError) { resolve(null); return; }
       resolve(resp?.[1] ?? null);
     });
   });
-}
-
-// Per-solve decision cache: bundled DB -> our logged verified rows -> cache.
-// Unchanged tiles in dynamic rounds hit the cache instead of re-running AI.
-const DECISION_CACHE = new Map();
-function decisionCacheSet(key, val) {
-  DECISION_CACHE.set(key, val);
-  if (DECISION_CACHE.size > 8000) {
-    const it = DECISION_CACHE.keys();
-    for (let i = 0; i < 1000; i++) DECISION_CACHE.delete(it.next().value);
-  }
-}
-async function lookupViaBackground(args) {
-  const key = args.imgtype + ':' + args.name + ':' + args.phash;
-  if (DECISION_CACHE.has(key)) return { selected: DECISION_CACHE.get(key) };
-  const res = await lookupViaBackgroundRaw('phash::lookup', args);
-  if (res && 'selected' in res) { decisionCacheSet(key, res.selected); return res; }
-  const logged = await lookupViaBackgroundRaw('phash::lookupLogged', args);
-  if (logged && 'selected' in logged) { decisionCacheSet(key, logged.selected); return logged; }
-  return res;
 }
 
 function caplogRPC(op, ...args) {
@@ -333,16 +313,7 @@ if (grid === '3x3') {
       if (resp && typeof resp === 'object' && !('error' in resp)) return resp;
       throw new Error('ai_offscreen_' + (resp?.error || 'empty'));
     }
-    const AI_IMG_CACHE = new Map();
-    function djb2str(str) {
-      let h = 5381;
-      for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
-      return (h >>> 0).toString(36);
-    }
-    function aiCacheKey(payload, img) {
-      return payload.task + '|' + payload.grid + '|' + img.length + '|' + djb2str(img);
-    }
-    async function recognizeDirect(payload) {
+    async function recognizeWithAI(payload) {
       if (!aiOffscreenFailed) {
         try {
           return await recognizeViaOffscreen(payload);
@@ -358,30 +329,6 @@ if (grid === '3x3') {
       }
       const { recognizeRecaptcha } = await recogModPromise;
       return recognizeRecaptcha(payload);
-    }
-    async function recognizeWithAI(payload) {
-      const imgs = payload && payload.image_data;
-      if (!imgs || !imgs.length) return recognizeDirect(payload);
-      if (imgs.length === 1) {
-        const key = aiCacheKey(payload, imgs[0]);
-        if (AI_IMG_CACHE.has(key)) return { data: [AI_IMG_CACHE.get(key)] };
-        const r = await recognizeDirect(payload);
-        if (r && Array.isArray(r.data) && r.data.length === 1) AI_IMG_CACHE.set(key, r.data[0]);
-        return r;
-      }
-      if (payload.grid !== '1x1') return recognizeDirect(payload);
-      const keys = imgs.map(im => aiCacheKey(payload, im));
-      const data = new Array(imgs.length);
-      const missIdx = [], missImgs = [];
-      keys.forEach((k, i) => {
-        if (AI_IMG_CACHE.has(k)) data[i] = AI_IMG_CACHE.get(k);
-        else { missIdx.push(i); missImgs.push(imgs[i]); }
-      });
-      if (!missImgs.length) return { data };
-      const r = await recognizeDirect({ ...payload, image_data: missImgs });
-      if (!r || 'error' in r || !Array.isArray(r.data)) return r;
-      missIdx.forEach((idx, k) => { data[idx] = r.data[k]; AI_IMG_CACHE.set(keys[idx], r.data[k]); });
-      return { data };
     }
 
 	async function d(e, t) {

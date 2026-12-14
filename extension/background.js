@@ -466,58 +466,6 @@ importScripts(chrome.runtime.getURL('background_sqlite.js'));
   }
 
   
-  // ---- Logged-decision lookup: reuse our own verified (tokenOk) rows ----
-  function ham64(a, b) {
-    let v = BigInt.asUintN(64, a ^ b), c = 0;
-    while (v) { v &= v - 1n; c++; }
-    return c;
-  }
-  const __loggedCache = new Map(); // store -> {ts, rows}
-  async function loggedRows(store) {
-    const hit = __loggedCache.get(store);
-    if (hit && Date.now() - hit.ts < 30000) return hit.rows;
-    const db = await openCaplogDB();
-    const rows = await new Promise((resolve, reject) => {
-      const tx = db.transaction(store, 'readonly');
-      const req = tx.objectStore(store).index('type').getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error || new Error('loggedRows failed'));
-    });
-    const verified = rows.filter(r => r && r.tokenOk && r.phash);
-    __loggedCache.set(store, { ts: Date.now(), rows: verified });
-    return verified;
-  }
-  async function queryLoggedPhash({ imgtype, name: label, phash }) {
-    try {
-      const target = BigInt('0x' + phash);
-      if (imgtype === '33') {
-        const rows = (await loggedRows('cap33plagin')).filter(r => r.type === label);
-        let best = null, bestD = 10;
-        for (const r of rows) {
-          try {
-            const d = ham64(BigInt('0x' + r.phash), target);
-            if (d < bestD) { bestD = d; best = r; if (d === 0) break; }
-          } catch (e) {}
-        }
-        return best ? { selected: !!best.selected } : {};
-      }
-      const rows = (await loggedRows('cap44plagin')).filter(r => r.type === label);
-      let best = null, bestD = 10;
-      for (const r of rows) {
-        try {
-          const d = ham64(BigInt('0x' + r.phash), target);
-          if (d < bestD) { bestD = d; best = r; if (d === 0) break; }
-        } catch (e) {}
-      }
-      if (!best) return {};
-      const bin = String(best.selected || '').padStart(16, '0').slice(0, 16);
-      return { selected: parseInt(bin || '0', 2).toString(16).toUpperCase().padStart(4, '0') };
-    } catch (e) {
-      return {};
-    }
-  }
-
-  ue['phash::lookupLogged'] = ([p]) => queryLoggedPhash(p);
   ue['caplog::put33']   = ([row])       => caplogPut('cap33plagin', row);
   ue['caplog::bulk33']  = ([rows])      => caplogBulkPut('cap33plagin', rows);
   ue['caplog::put44']   = ([row])       => caplogPut('cap44plagin', row);

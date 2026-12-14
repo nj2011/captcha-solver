@@ -63,11 +63,8 @@ worker startup). Image recognition runs in the persistent offscreen
 document instead of the per-frame content script, so the ONNX sessions
 stay warm across solves and WASM can use multiple threads where
 cross-origin isolation allows; the type model runs all tiles as one
-batch (sequential fallback). Decisions are also cached per solve, and
-phash lookups fall back to the extension's own verified logged rows
-(`tokenOk` caplog entries), so repeat images and unchanged tiles in
-dynamic rounds skip inference. The remaining time is Google serving
-each challenge round plus inference.
+batch (sequential fallback). The remaining time is Google serving each
+challenge round plus inference.
 
 ## Deploy (Render)
 
