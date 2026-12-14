@@ -45,7 +45,7 @@ from urllib.parse import unquote, urlsplit
 
 from patchright.sync_api import sync_playwright
 
-LISTEN = os.environ.get("SOLVER_LISTEN", "127.0.0.1:8192")
+LISTEN = os.environ.get("SOLVER_LISTEN") or f"0.0.0.0:{os.environ.get('PORT', '8192')}"
 TOKEN = os.environ.get("SOLVER_TOKEN", "")
 CHROMIUM = os.environ.get("CHROMIUM_PATH", "/usr/bin/chromium")
 IDLE_SEC = int(os.environ.get("IDLE_SEC", "300"))

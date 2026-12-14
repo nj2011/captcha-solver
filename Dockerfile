@@ -17,11 +17,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY solver.py .
-RUN mkdir -p /app/samples
+COPY solver.py docker-entrypoint.sh .
+RUN mkdir -p /app/samples && chmod +x /app/docker-entrypoint.sh
 
 ENV CHROMIUM_PATH=/usr/bin/chromium \
     SAMPLES_DIR=/app/samples
 
-# Render injects $PORT; solver.py listens on $SOLVER_LISTEN.
-CMD ["sh", "-c", "SOLVER_LISTEN=0.0.0.0:${PORT:-8192} exec xvfb-run -a -s '-screen 0 1280x800x24' python3 /app/solver.py"]
+# Render injects $PORT; entrypoint binds 0.0.0.0:$PORT.
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
