@@ -99,6 +99,11 @@ async def init_browser():
             f"--load-extension={EXTENSION_PATH}",
             "--no-sandbox",
             "--disable-gpu",
+            "--no-zygote",
+            "--aggressive-cache-discard",
+            "--disk-cache-size=1",
+            "--media-cache-size=1",
+            "--js-flags=--max-old-space-size=96",
             "--window-size=1280,900",
             f"--remote-debugging-port={CDP_PORT}",
         ],
@@ -267,7 +272,7 @@ async def solve_recaptcha(task):
                 print(f"[task {task.id}] No submit button: {e}")
             # Poll for the token
             start = time.time()
-            while time.time() - start < 120:
+            while time.time() - start < 300:
                 try:
                     token = await browser_page.evaluate("""
                         () => {

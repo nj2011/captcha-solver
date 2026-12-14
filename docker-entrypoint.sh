@@ -1,6 +1,7 @@
 #!/bin/sh
 set -e
 export DISPLAY=:99
+export MALLOC_ARENA_MAX=2
 echo "starting recaptcha-solver on port ${PORT:-8866} (extension: $EXTENSION_PATH)"
 
 start_xvfb() {
