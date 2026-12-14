@@ -115,6 +115,24 @@ browser_ready = asyncio.Event()      # set once the first worker is up
 workers_ready = 0
 worker_seq = 0
 active_solves = 0
+desired_workers = WORKER_COUNT       # target pool size (boot default, /workers API changes it)
+desired_lock = threading.Lock()
+
+
+def explicit_worker_cap():
+    """Hard ceiling for API-requested workers: >=512MB RAM each, at most 64."""
+    return max(1, min(64, detect_memory_bytes() // (512 * 1024 * 1024)))
+
+
+def get_desired_workers():
+    with desired_lock:
+        return desired_workers
+
+
+def set_desired_workers(n):
+    global desired_workers
+    with desired_lock:
+        desired_workers = n
 
 # Task storage
 tasks = {}
@@ -229,32 +247,43 @@ async def init_one_browser(idx):
     worker_seq = max(worker_seq, idx + 1)
     if workers_ready == 1:
         browser_ready.set()
-    print(f"[browser {idx}] ready ({workers_ready}/{WORKER_COUNT} workers)")
+    print(f"[browser {idx}] ready ({workers_ready}/{get_desired_workers()} workers)")
     return True
 
 
-async def init_rest_browsers():
-    """Bring up workers 2..N in the background (first worker serves faster)."""
-    for idx in range(1, WORKER_COUNT):
-        try:
-            await init_one_browser(idx)
-        except Exception as e:
-            print(f"[browser] init worker {idx} failed: {e}")
+async def worker_scaler():
+    """Reconcile the pool with desired_workers.
 
-
-async def replenish_worker():
-    """Replace a discarded (crashed) worker page."""
-    global worker_seq
-    idx = worker_seq
-    try:
-        await init_one_browser(idx)
-    except Exception as e:
-        print(f"[browser {idx}] replenish failed: {e}")
+    Boot: brings up workers 2..N in the background (worker 0 serves first).
+    /workers API: scales up by launching browsers, down by closing idle
+    ones. Also replaces discarded (crashed) workers."""
+    global workers_ready
+    while True:
+        await asyncio.sleep(2)
+        desired = get_desired_workers()
+        while workers_ready > desired:
+            try:
+                page = page_pool.get_nowait()
+            except asyncio.QueueEmpty:
+                break  # all busy; shrink on a later pass once idle
+            try:
+                await page.context.close()
+            except Exception:
+                pass
+            workers_ready -= 1
+            print(f"[scaler] worker closed, {workers_ready}/{desired} ready")
+        while workers_ready < desired:
+            idx = worker_seq
+            try:
+                await init_one_browser(idx)
+            except Exception as e:
+                print(f"[scaler] init worker {idx} failed: {e}")
+                break
 
 
 async def solve_recaptcha(task):
     """Solve on a pooled worker page; concurrent tasks use different pages."""
-    global solved_count, failed_count, active_solves
+    global solved_count, failed_count, active_solves, workers_ready
 
     try:
         await asyncio.wait_for(browser_ready.wait(), timeout=180)
@@ -401,11 +430,15 @@ async def solve_recaptcha(task):
                 print(f"[task {task.id}] page reset failed ({str(e)[:100]}), discarding worker")
                 healthy = False
         if not healthy:
+            # Discard this worker entirely; the scaler launches a replacement
             try:
-                await page.close()
+                await page.context.close()
             except Exception:
-                pass
-            asyncio.create_task(replenish_worker())
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            workers_ready = max(0, workers_ready - 1)
 
 
 # HTTP Handler
@@ -424,6 +457,7 @@ class SolverHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "mode": "playwright",
                 "workers": WORKER_COUNT,
+                "desired_workers": get_desired_workers(),
                 "workers_ready": workers_ready,
                 "idle_workers": page_pool.qsize(),
                 "active": active_solves,
@@ -493,6 +527,34 @@ class SolverHandler(BaseHTTPRequestHandler):
             asyncio.run_coroutine_threadsafe(solve_recaptcha(task), loop)
 
             self.send_text(f"OK|{task.id}")
+            return
+
+        if parsed.path == '/workers':
+            # JSON {"key":..., "workers":N} (form-encoded also accepted).
+            # Scales the browser pool up/down; reply is immediate, watch
+            # /health workers_ready for progress.
+            content_len = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(content_len).decode()
+            try:
+                data = json.loads(body) if body else {}
+            except Exception:
+                data = {k: v[0] for k, v in urllib.parse.parse_qs(body).items()}
+            if data.get('key', '') != API_KEY:
+                self.send_json({"errorId": 1, "errorCode": "ERROR_WRONG_USER_KEY"})
+                return
+            try:
+                n = int(data.get('workers'))
+            except Exception:
+                self.send_json({"errorId": 1, "errorCode": "ERROR_INVALID_WORKERS"}, 400)
+                return
+            cap = explicit_worker_cap()
+            if not 1 <= n <= cap:
+                self.send_json({"errorId": 1, "errorCode": f"ERROR_WORKERS_RANGE_1_{cap}"}, 400)
+                return
+            set_desired_workers(n)
+            print(f"[scaler] desired workers set to {n} (ready={workers_ready}, cap={cap})")
+            self.send_json({"errorId": 0, "workers_desired": n,
+                            "workers_ready": workers_ready, "cap": cap})
             return
 
         if parsed.path == '/createTask.php':
@@ -585,9 +647,9 @@ async def main():
         print("[browser] init failed after retries; HTTP still serving")
 
     await init_first_with_retries()
-    # Remaining workers come up in the background; solves can start on worker 0
-    if WORKER_COUNT > 1:
-        asyncio.create_task(init_rest_browsers())
+    # Scaler brings up the remaining workers in the background (solves can
+    # start on worker 0 meanwhile) and handles later /workers changes.
+    asyncio.create_task(worker_scaler())
 
     # Keep running
     try:
