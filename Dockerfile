@@ -2,11 +2,10 @@ FROM python:3.12-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    EXTENSION_PATH=/app/extension
 
-# Headed Chromium + Xvfb for patchright; libgl/glib for ddddocr (opencv).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        chromium \
         xvfb xauth \
         libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 \
         libasound2 libpango-1.0-0 libcairo2 libxkbcommon0 \
@@ -15,13 +14,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install -r requirements.txt && playwright install --with-deps chromium
 
-COPY solver.py docker-entrypoint.sh .
-RUN mkdir -p /app/samples && chmod +x /app/docker-entrypoint.sh
+COPY server.py docker-entrypoint.sh ./
+COPY extension ./extension
+RUN chmod +x /app/docker-entrypoint.sh
 
-ENV CHROMIUM_PATH=/usr/bin/chromium \
-    SAMPLES_DIR=/app/samples
-
-# Render injects $PORT; entrypoint binds 0.0.0.0:$PORT.
+# Server reads $PORT and $CAPTCHA_PLUGIN_KEY (2captcha-compatible key).
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
