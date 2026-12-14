@@ -30,12 +30,30 @@ BASE=https://captcha-solver-dlva.onrender.com
 KEY=<SOLVER_TOKEN>
 ID=$(curl -s $BASE/in.php -d "key=$KEY" -d "method=userrecaptcha" -d "version=v2" \
   -d "googlekey=<sitekey>" -d "pageurl=<page-url>" | cut -d'|' -f2)
-curl -s "$BASE/res.php?key=$KEY&id=$ID"   # poll every 5s, up to ~120s
+curl -s "$BASE/res.php?key=$KEY&id=$ID"   # poll every 5s, up to ~5 min (longer if queued)
 ```
 
-Requests are serial (one solve at a time). Tokens expire in ~2 minutes —
-submit the form that needs the token immediately, from the same IP the
-browser solved from when possible.
+Solving is parallel: a pool of independent Chromium workers (one browser +
+extension instance each) works on tasks concurrently; extra tasks queue for
+the next free worker. Pool size auto-detects from the plan's memory limit
+(cgroup), budgeted at ~900 MB per worker, capped at 16:
+
+| Plan RAM | Workers |
+|---|---|
+| 512 MB (free) | 1 |
+| 2 GB | 2 |
+| 8 GB | 8–9 |
+| 96 GB | 16 (cap) |
+
+Override with `SOLVER_WORKERS=<n>` (cap raises via `SOLVER_MAX_WORKERS`).
+After changing the plan in the Render dashboard, restart/redeploy the
+service so the new memory limit is detected. `/health` reports
+`workers`, `workers_ready`, `active`, `queue`, `memory_bytes`.
+
+Tokens expire in ~2 minutes — submit the form that needs the token
+immediately, from the same IP the browser solved from when possible.
+Clients using `--jobs N` (see `a.py`) should poll at least
+~5 min × solves-queued-per-worker.
 
 ## Deploy (Render)
 

@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
 """
 reCAPTCHA v2 Solver Server (2captcha-compatible API)
-Uses Playwright with persistent context to load CaptchaPlugin extension properly.
+Uses Playwright with persistent contexts to load CaptchaPlugin extension.
 Then uses CDP to navigate, click checkbox, and extract token.
+
+Concurrency / plans:
+  A pool of independent browser workers (one Chromium + extension instance
+  each) solves tasks in parallel. Pool size is auto-detected from the
+  memory limit of the hosting plan (cgroup limit, falling back to system
+  RAM), budgeted at ~900 MB per worker, capped at 16:
+    512 MB free tier -> 1 worker (previous behaviour)
+    2 GB             -> 2 workers
+    8 GB             -> 8 workers
+    96 GB            -> 16 workers (cap; raise via SOLVER_MAX_WORKERS)
+  Override with SOLVER_WORKERS. Extra tasks queue for the next free worker.
 """
 import asyncio, json, os, sys, time, threading, uuid, urllib.parse, hashlib, signal
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from playwright.async_api import async_playwright
 
 CDP_PORT = 9333
 SERVER_PORT = int(os.environ.get("PORT", "8866"))
 EXTENSION_PATH = os.environ.get("EXTENSION_PATH", "/app/extension")
+MEM_PER_WORKER = 900 * 1024 * 1024  # ~900 MB per Chromium+extension worker
+MAX_WORKERS_CAP = int(os.environ.get("SOLVER_MAX_WORKERS", "16"))
 
 HOOK_JS = r"""
 window.__tokens = [];
@@ -48,20 +61,76 @@ try:
 except:
     API_KEY = os.environ.get("CAPTCHA_PLUGIN_KEY", "") or os.environ.get("SOLVER_TOKEN", "")
 
-# Global browser state
-browser = None
-browser_ctx = None
-browser_page = None
+
+def detect_memory_bytes():
+    """Memory available to this process: cgroup limit if set, else system RAM."""
+    # cgroup v2 (Render/Docker default)
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            v = f.read().strip()
+            if v and v != "max":
+                return int(v)
+    except Exception:
+        pass
+    # cgroup v1
+    try:
+        with open("/sys/fs/cgroup/memory/memory.limit_in_bytes") as f:
+            v = int(f.read().strip())
+            if 0 < v < (1 << 60):  # huge sentinel means unlimited
+                return v
+    except Exception:
+        pass
+    # fallback: total system RAM
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except Exception:
+        return 512 * 1024 * 1024
+
+
+def compute_workers():
+    """Pool size: SOLVER_WORKERS override, else RAM/900MB clamped to [1, cap]."""
+    override = os.environ.get("SOLVER_WORKERS", "").strip()
+    if override:
+        try:
+            return max(1, int(override))
+        except ValueError:
+            pass
+    mem = detect_memory_bytes()
+    return max(1, min(MAX_WORKERS_CAP, mem // MEM_PER_WORKER))
+
+
+WORKER_COUNT = compute_workers()
+
+# Worker pool state
 pw_instance = None
-cdp_session = None
-browser_ready = asyncio.Event()
+page_pool = asyncio.Queue()          # idle worker pages
+browser_ready = asyncio.Event()      # set once the first worker is up
+workers_ready = 0
+worker_seq = 0
+active_solves = 0
 
 # Task storage
 tasks = {}
 tasks_lock = threading.Lock()
 solved_count = 0
 failed_count = 0
-solving_lock = asyncio.Lock()  # Only one solve at a time
+
+
+def prune_tasks():
+    """Drop finished tasks older than 10 min (jobs clients poll, then forget)."""
+    now = time.time()
+    with tasks_lock:
+        old = [tid for tid, t in tasks.items()
+               if t.status != "processing" and now - t.created_at > 600]
+        for tid in old:
+            del tasks[tid]
 
 
 class Task:
@@ -75,22 +144,54 @@ class Task:
         self.created_at = time.time()
 
 
-async def init_browser():
-    """Launch Playwright with persistent context to load the extension"""
-    global browser, browser_ctx, browser_page, pw_instance, cdp_session
-    
-    print("[browser] Starting Playwright with extension...")
-    pw_instance = await async_playwright().start()
-    
-    # Persistent context is what makes extensions work properly
-    # Unlike --load-extension, persistent context registers content scripts BEFORE page load
-    user_data_dir = "/tmp/captcha-browser-profile"
+async def _configure_extension(page, cdp):
+    """Best-effort: set API key / enable WS mode via the extension popup."""
+    try:
+        result = await cdp.send('Target.getTargets')
+        ext_id = None
+        for target in result.get('targetInfos', []):
+            url = target.get('url', '')
+            if 'chrome-extension://' in url and 'captcha' in url.lower():
+                ext_id = url.split('chrome-extension://')[1].split('/')[0]
+                break
+        if ext_id:
+            ctx = page.context
+            opt_page = await ctx.new_page()
+            await opt_page.goto(f"chrome-extension://{ext_id}/popup.html")
+            await asyncio.sleep(2)
+            await opt_page.evaluate(f"""
+                () => {{
+                    const inputs = document.querySelectorAll('input');
+                    inputs.forEach(i => {{
+                        if (i.type === 'text' || i.type === 'password' || i.name?.includes('key') || i.name?.includes('api')) {{
+                            i.value = '{API_KEY}';
+                            i.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        }}
+                    }});
+                    const buttons = document.querySelectorAll('button');
+                    buttons.forEach(b => {{
+                        const t = b.textContent.toLowerCase();
+                        if (t.includes('save') || t.includes('enable') || t.includes('ws') || t.includes('connect')) {{
+                            b.click();
+                        }}
+                    }});
+                }}
+            """)
+            print("[browser] Configured extension via popup")
+            await opt_page.close()
+    except Exception as e:
+        print(f"[browser] Extension config attempt: {e}")
+
+
+async def init_one_browser(idx):
+    """Launch one worker browser (own persistent profile) and pool its page.
+
+    Returns True on success. The first worker also sets browser_ready."""
+    global workers_ready, worker_seq
+    user_data_dir = "/tmp/captcha-browser-profile" if idx == 0 else f"/tmp/captcha-browser-profile-{idx}"
     os.makedirs(user_data_dir, exist_ok=True)
-    
-    # Set DISPLAY for headed mode (needed for extension rendering)
     os.environ["DISPLAY"] = ":99"
-    
-    browser_ctx = await pw_instance.chromium.launch_persistent_context(
+    ctx = await pw_instance.chromium.launch_persistent_context(
         user_data_dir,
         executable_path=os.environ.get("CHROMIUM_PATH") or None,
         headless=False,  # Must be false for extensions
@@ -105,83 +206,55 @@ async def init_browser():
             "--media-cache-size=1",
             "--js-flags=--max-old-space-size=96",
             "--window-size=1280,900",
-            f"--remote-debugging-port={CDP_PORT}",
+            f"--remote-debugging-port={CDP_PORT + idx}",
         ],
         ignore_default_args=["--disable-extensions"],
     )
-    
-    # Create a page
-    browser_page = await browser_ctx.new_page()
-    await browser_page.add_init_script(HOOK_JS)
-    await browser_page.goto("about:blank")
-    
-    # Get CDP session for low-level operations
-    cdp = await browser_page.context.new_cdp_session(browser_page)
-    cdp_session = cdp
-    
+    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    await page.add_init_script(HOOK_JS)
+    await page.goto("about:blank")
     # Wait for extension service worker to initialize
-    print("[browser] Waiting for extension to initialize...")
     await asyncio.sleep(5)
-    
-    # Configure extension via CDP - set API key and enable WS mode
-    # We need to send messages to the extension's service worker
-    # The easiest way: navigate to the extension's options page
-    # First, find the extension ID
-    pages = browser_ctx.pages
-    print(f"[browser] {len(pages)} pages open")
-    
-    # Try to configure extension via its service worker
-    # Navigate to extension options page to set API key
-    ext_id = None
     try:
-        # List all targets via CDP to find the extension
-        result = await cdp.send('Target.getTargets')
-        for target in result.get('targetInfos', []):
-            url = target.get('url', '')
-            if 'chrome-extension://' in url and 'captcha' in url.lower():
-                ext_id = url.split('chrome-extension://')[1].split('/')[0]
-                break
-        
-        if ext_id:
-            print(f"[browser] Found extension ID: {ext_id}")
-            # Navigate to options/popup to configure
-            opt_page = await browser_ctx.new_page()
-            await opt_page.goto(f"chrome-extension://{ext_id}/popup.html")
-            await asyncio.sleep(2)
-            
-            # Set API key and enable WS mode via the popup
-            await opt_page.evaluate(f"""
-                () => {{
-                    // Try to find and fill in the API key field
-                    const inputs = document.querySelectorAll('input');
-                    inputs.forEach(i => {{
-                        if (i.type === 'text' || i.type === 'password' || i.name?.includes('key') || i.name?.includes('api')) {{
-                            i.value = '{API_KEY}';
-                            i.dispatchEvent(new Event('input', {{bubbles: true}}));
-                        }}
-                    }});
-                    // Try to click enable/save buttons
-                    const buttons = document.querySelectorAll('button');
-                    buttons.forEach(b => {{
-                        const t = b.textContent.toLowerCase();
-                        if (t.includes('save') || t.includes('enable') || t.includes('ws') || t.includes('connect')) {{
-                            b.click();
-                        }}
-                    }});
-                }}
-            """)
-            print("[browser] Configured extension via popup")
-            await opt_page.close()
+        cdp = await page.context.new_cdp_session(page)
+        await _configure_extension(page, cdp)
+        try:
+            await cdp.detach()
+        except Exception:
+            pass
     except Exception as e:
-        print(f"[browser] Extension config attempt: {e}")
-    
-    browser_ready.set()
-    print("[browser] Ready!")
+        print(f"[browser {idx}] config skipped: {e}")
+    await page_pool.put(page)
+    workers_ready += 1
+    worker_seq = max(worker_seq, idx + 1)
+    if workers_ready == 1:
+        browser_ready.set()
+    print(f"[browser {idx}] ready ({workers_ready}/{WORKER_COUNT} workers)")
+    return True
+
+
+async def init_rest_browsers():
+    """Bring up workers 2..N in the background (first worker serves faster)."""
+    for idx in range(1, WORKER_COUNT):
+        try:
+            await init_one_browser(idx)
+        except Exception as e:
+            print(f"[browser] init worker {idx} failed: {e}")
+
+
+async def replenish_worker():
+    """Replace a discarded (crashed) worker page."""
+    global worker_seq
+    idx = worker_seq
+    try:
+        await init_one_browser(idx)
+    except Exception as e:
+        print(f"[browser {idx}] replenish failed: {e}")
 
 
 async def solve_recaptcha(task):
-    """Solve a reCAPTCHA by navigating to the page and clicking the checkbox"""
-    global solved_count, failed_count
+    """Solve on a pooled worker page; concurrent tasks use different pages."""
+    global solved_count, failed_count, active_solves
 
     try:
         await asyncio.wait_for(browser_ready.wait(), timeout=180)
@@ -192,166 +265,194 @@ async def solve_recaptcha(task):
         print(f"[task {task.id}] browser not ready")
         return
 
-    async with solving_lock:
-        try:
-            print(f"[task {task.id}] Navigating to {task.pageurl}")
-            
-            # Navigate the page to the target URL
-            await browser_page.goto(task.pageurl, wait_until="domcontentloaded", timeout=30000)
-            await asyncio.sleep(4)
-            
-            # Find the reCAPTCHA anchor iframe and click the checkbox
-            frames = browser_page.frames
-            anchor_frame = None
-            for frame in frames:
-                url = frame.url
-                if 'recaptcha' in url and 'anchor' in url:
-                    anchor_frame = frame
-                    break
-            
-            if anchor_frame:
-                print(f"[task {task.id}] Found anchor frame, clicking checkbox...")
-                # Click the checkbox element inside the anchor iframe (best-effort:
-                # invisible widgets have a hidden anchor whose click may time out;
-                # the form-submit trigger below is the fallback, so never abort here)
-                checkbox = anchor_frame.locator('#recaptcha-anchor')
-                try:
-                    await checkbox.click(timeout=5000, force=True)
-                except Exception as e:
-                    print(f"[task {task.id}] anchor click failed ({str(e)[:120]}), continuing to submit trigger")
-                print(f"[task {task.id}] Clicked checkbox!")
-                # Also dispatch a real mouse event via CDP as backup
-                try:
-                    box = await checkbox.bounding_box()
-                    if box:
-                        cx = box['x'] + box['width'] / 2
-                        cy = box['y'] + box['height'] / 2
-                        cdp = await browser_page.context.new_cdp_session(browser_page)
-                        await cdp.send('Input.dispatchMouseEvent', {
-                            'type': 'mousePressed', 'x': cx, 'y': cy,
-                            'button': 'left', 'clickCount': 1
-                        })
-                        await asyncio.sleep(0.05)
-                        await cdp.send('Input.dispatchMouseEvent', {
-                            'type': 'mouseReleased', 'x': cx, 'y': cy,
-                            'button': 'left', 'clickCount': 1
-                        })
-                        print(f"[task {task.id}] CDP mouse click at ({cx:.0f}, {cy:.0f})")
-                except Exception as e:
-                    print(f"[task {task.id}] CDP click fallback: {e}")
-            else:
-                print(f"[task {task.id}] No anchor frame found, trying direct click...")
-                # Try clicking based on iframe position
-                try:
-                    iframes = await browser_page.query_selector_all('iframe[src*="recaptcha"]')
-                    for iframe in iframes:
-                        src = await iframe.get_attribute('src')
-                        if src and 'anchor' in src:
-                            box = await iframe.bounding_box()
-                            if box:
-                                cx = box['x'] + 28
-                                cy = box['y'] + box['height'] / 2
-                                await browser_page.mouse.click(cx, cy)
-                                print(f"[task {task.id}] Clicked at ({cx}, {cy})")
-                                break
-                except Exception as e:
-                    print(f"[task {task.id}] Direct click failed: {e}")
-            
-            # Invisible widgets: fill form (if any) then submit fires execute()
-            for _sel, _val in [
-                ("input[type=email], input[name*=email i], input[placeholder*=email i]", "solver@example.com"),
-                ("input[type=password]", "SolverPlaceholder1!"),
-            ]:
-                try:
-                    await browser_page.locator(_sel).first.fill(_val, timeout=3000)
-                except Exception:
-                    pass
+    page = await page_pool.get()  # waits for a free worker (the queue)
+    active_solves += 1
+    cdp = None
+    healthy = True
+    try:
+        print(f"[task {task.id}] Navigating to {task.pageurl}")
+
+        await page.goto(task.pageurl, wait_until="domcontentloaded", timeout=30000)
+        await asyncio.sleep(4)
+
+        # Find the reCAPTCHA anchor iframe and click the checkbox
+        frames = page.frames
+        anchor_frame = None
+        for frame in frames:
+            url = frame.url
+            if 'recaptcha' in url and 'anchor' in url:
+                anchor_frame = frame
+                break
+
+        if anchor_frame:
+            print(f"[task {task.id}] Found anchor frame, clicking checkbox...")
+            # Click the checkbox element inside the anchor iframe (best-effort:
+            # invisible widgets have a hidden anchor whose click may time out;
+            # the form-submit trigger below is the fallback, so never abort here)
+            checkbox = anchor_frame.locator('#recaptcha-anchor')
             try:
-                await browser_page.locator('input[type="checkbox"]').first.check(timeout=3000, force=True)
+                await checkbox.click(timeout=5000, force=True)
+            except Exception as e:
+                print(f"[task {task.id}] anchor click failed ({str(e)[:120]}), continuing to submit trigger")
+            print(f"[task {task.id}] Clicked checkbox!")
+            # Also dispatch a real mouse event via CDP as backup
+            try:
+                box = await checkbox.bounding_box()
+                if box:
+                    cx = box['x'] + box['width'] / 2
+                    cy = box['y'] + box['height'] / 2
+                    cdp = await page.context.new_cdp_session(page)
+                    await cdp.send('Input.dispatchMouseEvent', {
+                        'type': 'mousePressed', 'x': cx, 'y': cy,
+                        'button': 'left', 'clickCount': 1
+                    })
+                    await asyncio.sleep(0.05)
+                    await cdp.send('Input.dispatchMouseEvent', {
+                        'type': 'mouseReleased', 'x': cx, 'y': cy,
+                        'button': 'left', 'clickCount': 1
+                    })
+                    print(f"[task {task.id}] CDP mouse click at ({cx:.0f}, {cy:.0f})")
+            except Exception as e:
+                print(f"[task {task.id}] CDP click fallback: {e}")
+        else:
+            print(f"[task {task.id}] No anchor frame found, trying direct click...")
+            # Try clicking based on iframe position
+            try:
+                iframes = await page.query_selector_all('iframe[src*="recaptcha"]')
+                for iframe in iframes:
+                    src = await iframe.get_attribute('src')
+                    if src and 'anchor' in src:
+                        box = await iframe.bounding_box()
+                        if box:
+                            cx = box['x'] + 28
+                            cy = box['y'] + box['height'] / 2
+                            await page.mouse.click(cx, cy)
+                            print(f"[task {task.id}] Clicked at ({cx}, {cy})")
+                            break
+            except Exception as e:
+                print(f"[task {task.id}] Direct click failed: {e}")
+
+        # Invisible widgets: fill form (if any) then submit fires execute()
+        for _sel, _val in [
+            ("input[type=email], input[name*=email i], input[placeholder*=email i]", "solver@example.com"),
+            ("input[type=password]", "SolverPlaceholder1!"),
+        ]:
+            try:
+                await page.locator(_sel).first.fill(_val, timeout=3000)
             except Exception:
                 pass
-            try:
-                await browser_page.locator("button[type=submit]").first.click(timeout=5000)
-                print(f"[task {task.id}] Clicked submit button (invisible trigger)")
-            except Exception as e:
-                print(f"[task {task.id}] No submit button: {e}")
-            # Poll for the token
-            start = time.time()
-            while time.time() - start < 300:
-                try:
-                    token = await browser_page.evaluate("""
-                        () => {
-                            if (window.__tokens && window.__tokens.length) return window.__tokens[0];
-                            const el = document.getElementById('g-recaptcha-response');
-                            if (el && el.value && el.value.length > 10) return el.value;
-                            const els = document.querySelectorAll('[name=g-recaptcha-response]');
-                            if (els.length && els[0].value && els[0].value.length > 10) return els[0].value;
-                            return '';
-                        }
-                    """)
-                    if token:
-                        task.token = token
-                        task.status = "solved"
-                        solved_count += 1
-                        print(f"[task {task.id}] SOLVED in {int(time.time()-start)}s")
-                        return
-                except:
-                    pass
-                await asyncio.sleep(3)
-            
-            task.status = "failed"
-            task.error = "TIMEOUT"
-            failed_count += 1
-            print(f"[task {task.id}] TIMEOUT after 120s")
-            
+        try:
+            await page.locator('input[type="checkbox"]').first.check(timeout=3000, force=True)
+        except Exception:
+            pass
+        try:
+            await page.locator("button[type=submit]").first.click(timeout=5000)
+            print(f"[task {task.id}] Clicked submit button (invisible trigger)")
         except Exception as e:
-            task.status = "failed"
-            task.error = str(e)
-            failed_count += 1
-            print(f"[task {task.id}] ERROR: {e}")
+            print(f"[task {task.id}] No submit button: {e}")
+        # Poll for the token
+        start = time.time()
+        while time.time() - start < 300:
+            try:
+                token = await page.evaluate("""
+                    () => {
+                        if (window.__tokens && window.__tokens.length) return window.__tokens[0];
+                        const el = document.getElementById('g-recaptcha-response');
+                        if (el && el.value && el.value.length > 10) return el.value;
+                        const els = document.querySelectorAll('[name=g-recaptcha-response]');
+                        if (els.length && els[0].value && els[0].value.length > 10) return els[0].value;
+                        return '';
+                    }
+                """)
+                if token:
+                    task.token = token
+                    task.status = "solved"
+                    solved_count += 1
+                    print(f"[task {task.id}] SOLVED in {int(time.time()-start)}s")
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(3)
 
+        task.status = "failed"
+        task.error = "TIMEOUT"
+        failed_count += 1
+        print(f"[task {task.id}] TIMEOUT after 300s")
 
-def run_solve_in_loop(task):
-    """Run async solve in the event loop"""
-    asyncio.run_coroutine_threadsafe(solve_recaptcha(task), loop)
+    except Exception as e:
+        task.status = "failed"
+        task.error = str(e)
+        failed_count += 1
+        healthy = False
+        print(f"[task {task.id}] ERROR: {e}")
+    finally:
+        active_solves -= 1
+        if cdp is not None:
+            try:
+                await cdp.detach()
+            except Exception:
+                pass
+        if healthy:
+            # Reset page state (fresh __tokens via init script) for next task
+            try:
+                await page.goto("about:blank", timeout=10000)
+                await page_pool.put(page)
+            except Exception as e:
+                print(f"[task {task.id}] page reset failed ({str(e)[:100]}), discarding worker")
+                healthy = False
+        if not healthy:
+            try:
+                await page.close()
+            except Exception:
+                pass
+            asyncio.create_task(replenish_worker())
 
 
 # HTTP Handler
 class SolverHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         print(f"[http] {args[0]}")
-    
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(parsed.query)
-        
+
         if parsed.path == '/health':
+            with tasks_lock:
+                processing = len([t for t in tasks.values() if t.status == "processing"])
             self.send_json({
                 "status": "ok",
                 "mode": "playwright",
-                "queue": len([t for t in tasks.values() if t.status == "processing"]),
+                "workers": WORKER_COUNT,
+                "workers_ready": workers_ready,
+                "idle_workers": page_pool.qsize(),
+                "active": active_solves,
+                "queue": max(0, processing - active_solves),
+                "tasks_processing": processing,
                 "solved": solved_count,
-                "active": len([t for t in tasks.values() if t.status == "processing"]),
                 "failed": failed_count,
-                "browser": "chromium-playwright"
+                "browser": "chromium-playwright",
+                "memory_bytes": detect_memory_bytes(),
             })
             return
-        
+
         if parsed.path == '/res.php':
+
+            prune_tasks()
             key = params.get('key', [''])[0]
             task_id = params.get('id', [''])[0]
-            
+
             if key != API_KEY:
                 self.send_text("ERROR_WRONG_USER_KEY")
                 return
-            
+
             with tasks_lock:
                 task = tasks.get(task_id)
-            
+
             if not task:
                 self.send_text("ERROR_NO_SUCH_TASK")
                 return
-            
+
             if task.status == "processing":
                 self.send_text("CAPCHA_NOT_READY")
             elif task.status == "solved":
@@ -359,76 +460,78 @@ class SolverHandler(BaseHTTPRequestHandler):
             elif task.status == "failed":
                 self.send_text(f"ERROR|{task.error}")
             return
-        
+
         self.send_text("ERROR_WRONG_METHOD", 405)
-    
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        
+
         if parsed.path == '/in.php':
+            prune_tasks()
             content_len = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_len).decode()
             params = urllib.parse.parse_qs(body)
-            
+
             key = params.get('key', [''])[0]
-            
+
             if key != API_KEY:
                 self.send_text("ERROR_WRONG_USER_KEY")
                 return
-            
+
             googlekey = params.get('googlekey', [''])[0]
             pageurl = params.get('pageurl', [''])[0]
-            
+
             if not googlekey or not pageurl:
                 self.send_text("ERROR_MISSING_PARAMS")
                 return
-            
+
             task = Task(googlekey, pageurl)
             with tasks_lock:
                 tasks[task.id] = task
-            
-            # Schedule solve in the async loop
+
+            # Schedule solve in the async loop (runs when a worker is free)
             asyncio.run_coroutine_threadsafe(solve_recaptcha(task), loop)
-            
+
             self.send_text(f"OK|{task.id}")
             return
-        
+
         if parsed.path == '/createTask.php':
+            prune_tasks()
             content_len = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_len).decode()
             data = json.loads(body) if body else {}
-            
+
             client_key = data.get('clientKey', '')
             if client_key != API_KEY:
                 self.send_json({"errorId": 1, "errorCode": "ERROR_KEY_DOES_NOT_EXIST"})
                 return
-            
+
             task_data = data.get('task', {})
             website_key = task_data.get('websiteKey', '')
             website_url = task_data.get('websiteURL', '')
-            
+
             task = Task(website_key, website_url)
             with tasks_lock:
                 tasks[task.id] = task
-            
+
             asyncio.run_coroutine_threadsafe(solve_recaptcha(task), loop)
-            
+
             self.send_json({"errorId": 0, "taskId": int(task.id)})
             return
-        
+
         if parsed.path == '/getTaskResult.php':
             content_len = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_len).decode()
             data = json.loads(body) if body else {}
-            
+
             task_id = str(data.get('taskId', ''))
             with tasks_lock:
                 task = tasks.get(task_id)
-            
+
             if not task:
                 self.send_json({"errorId": 1, "errorCode": "ERROR_NO_SUCH_TASK"})
                 return
-            
+
             if task.status == "processing":
                 self.send_json({"errorId": 0, "status": "processing"})
             elif task.status == "solved":
@@ -436,15 +539,15 @@ class SolverHandler(BaseHTTPRequestHandler):
             elif task.status == "failed":
                 self.send_json({"errorId": 1, "status": "failed", "errorCode": task.error})
             return
-        
+
         self.send_text("ERROR_WRONG_METHOD", 405)
-    
+
     def send_text(self, text, code=200):
         self.send_response(code)
         self.send_header('Content-Type', 'text/plain')
         self.end_headers()
         self.wfile.write(text.encode())
-    
+
     def send_json(self, obj, code=200):
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
@@ -453,31 +556,38 @@ class SolverHandler(BaseHTTPRequestHandler):
 
 
 async def main():
-    global loop
+    global loop, pw_instance
     loop = asyncio.get_event_loop()
-    
+
     print(f"reCAPTCHA v2 Solver Server (Playwright Edition)")
     print(f"  API Key: {API_KEY[:4]}...{API_KEY[-4:]} (len={len(API_KEY)})")
     print(f"  Server Port: {SERVER_PORT}")
     print(f"  Extension: {EXTENSION_PATH}")
-    
+    print(f"  Memory detected: {detect_memory_bytes() // (1024*1024)} MB -> {WORKER_COUNT} worker(s)")
+
     # Start HTTP first so port detection/health never depend on browser
-    server = HTTPServer(('0.0.0.0', SERVER_PORT), SolverHandler)
+    server = ThreadingHTTPServer(('0.0.0.0', SERVER_PORT), SolverHandler)
+    server.daemon_threads = True
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     print(f"[http] Server listening on :{SERVER_PORT}")
 
-    async def init_with_retries():
+    pw_instance = await async_playwright().start()
+
+    async def init_first_with_retries():
         for attempt in range(1, 6):
             try:
-                await init_browser()
+                await init_one_browser(0)
                 return
             except Exception as e:
                 print(f"[browser] init attempt {attempt} failed: {e}")
                 await asyncio.sleep(5)
         print("[browser] init failed after retries; HTTP still serving")
 
-    asyncio.create_task(init_with_retries())
+    await init_first_with_retries()
+    # Remaining workers come up in the background; solves can start on worker 0
+    if WORKER_COUNT > 1:
+        asyncio.create_task(init_rest_browsers())
 
     # Keep running
     try:
