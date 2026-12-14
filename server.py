@@ -211,9 +211,14 @@ async def solve_recaptcha(task):
             
             if anchor_frame:
                 print(f"[task {task.id}] Found anchor frame, clicking checkbox...")
-                # Click the checkbox element inside the anchor iframe
+                # Click the checkbox element inside the anchor iframe (best-effort:
+                # invisible widgets have a hidden anchor whose click may time out;
+                # the form-submit trigger below is the fallback, so never abort here)
                 checkbox = anchor_frame.locator('#recaptcha-anchor')
-                await checkbox.click(timeout=10000, force=True)
+                try:
+                    await checkbox.click(timeout=5000, force=True)
+                except Exception as e:
+                    print(f"[task {task.id}] anchor click failed ({str(e)[:120]}), continuing to submit trigger")
                 print(f"[task {task.id}] Clicked checkbox!")
                 # Also dispatch a real mouse event via CDP as backup
                 try:
