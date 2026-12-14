@@ -34,7 +34,7 @@ async function ort() {
         // Multi-threaded WASM needs cross-origin isolation (available in the
         // extension offscreen document, not in web-page content scripts).
         if (mod.env && mod.env.wasm && globalThis.crossOriginIsolated) {
-          mod.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
+          mod.env.wasm.numThreads = Math.min(8, navigator.hardwareConcurrency || 2);
           mod.env.wasm.simd = true;
         }
       } catch (e) { console.warn('[ort] thread config skipped:', e); }
